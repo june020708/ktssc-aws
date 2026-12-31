@@ -1,5 +1,10 @@
-# 공개 레포다. frontend와 backend만 올리고 나머지는 올리지 않는다.
+# 공개 레포라 앱과 ECR 워크플로만 허용한다.
 /*
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/push-ecr.yml
 !/.gitignore
 !/README.md
 !/frontend/
