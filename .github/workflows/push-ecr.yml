@@ -87,11 +87,14 @@ jobs:
         env:
           IMAGE_URI: ${{ steps.push.outputs.image }}
         run: |
-          revision=$(aws lambda update-function-code \
+          aws lambda update-function-code \
             --function-name "$LAMBDA_FUNCTION" --image-uri "$IMAGE_URI" \
-            --query RevisionId --output text)
+            --query LastUpdateStatus --output text
           aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
           active=$(aws lambda get-function-configuration --function-name "$LAMBDA_FUNCTION" \
-            --query RevisionId --output text)
-          test "$active" = "$revision"
-          echo "Deployed $LAMBDA_FUNCTION revision $revision" | tee -a "$GITHUB_STEP_SUMMARY"
+            --query CodeSha256 --output text)
+          if [[ "$active" != "${IMAGE_URI##*@sha256:}" ]]; then
+            echo "::error::Lambda code hash $active does not match ${IMAGE_URI##*@}"
+            exit 1
+          fi
+          echo "Deployed $LAMBDA_FUNCTION sha256:$active" | tee -a "$GITHUB_STEP_SUMMARY"
