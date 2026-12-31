@@ -26,10 +26,11 @@ const WORK = {
 
 const BUY = "무향 물티슈를 2만 원 안으로 사 줘";
 const COMPARE = "무향 물티슈 6팩 가격만 비교해 줘";
+const apiBase = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
 
 async function checkServer(): Promise<"ok" | "error"> {
   try {
-    const response = await fetch("/health", { signal: AbortSignal.timeout(5000) });
+    const response = await fetch(`${apiBase}/health`, { signal: AbortSignal.timeout(5000) });
     const body = await response.json();
     return response.ok && body.status === "ok" ? "ok" : "error";
   } catch {
