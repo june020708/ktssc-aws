@@ -1,0 +1,12 @@
+# 공개 레포다. frontend와 backend만 올리고 나머지는 올리지 않는다.
+/*
+!/.gitignore
+!/README.md
+!/frontend/
+!/backend/
+/frontend/디자인/
+
+.env*
+**/.claude/settings.local.json
+
+.DS_Store
