@@ -1,4 +1,4 @@
-name: Build and push Lambda image
+name: Build and deploy Lambda image
 
 on:
   push:
@@ -27,6 +27,7 @@ jobs:
     env:
       AWS_REGION: ap-southeast-2
       ECR_REPOSITORY: ai-payment-backend
+      LAMBDA_FUNCTION: ai-payment-backend
       DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
       - uses: actions/checkout@v7
@@ -67,11 +68,30 @@ jobs:
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Push tested image
+        id: push
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
           image_uri="$ECR_REGISTRY/$ECR_REPOSITORY:latest"
           docker tag ai-payment-backend:build-check "$image_uri"
-          docker push "$image_uri"
-          echo "Image pushed: $image_uri" >> "$GITHUB_STEP_SUMMARY"
+          set -eo pipefail
+          docker push "$image_uri" | tee "$RUNNER_TEMP/push.log"
+          digest=$(awk '$1 == "latest:" && $2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
+          echo "Image pushed: $image_uri ($digest)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy image to Lambda and wait for completion
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          IMAGE_URI: ${{ steps.push.outputs.image }}
+        run: |
+          revision=$(aws lambda update-function-code \
+            --function-name "$LAMBDA_FUNCTION" --image-uri "$IMAGE_URI" \
+            --query RevisionId --output text)
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION"
+          active=$(aws lambda get-function-configuration --function-name "$LAMBDA_FUNCTION" \
+            --query RevisionId --output text)
+          test "$active" = "$revision"
+          echo "Deployed $LAMBDA_FUNCTION revision $revision" | tee -a "$GITHUB_STEP_SUMMARY"
