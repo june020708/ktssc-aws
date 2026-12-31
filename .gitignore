@@ -1,5 +1,10 @@
-# 공개 레포라 앱과 ECR 워크플로만 허용한다.
+# 공개 저장소에는 앱, ECR 워크플로와 검토한 증빙 이미지만 포함한다.
 /*
+!/docs/
+/docs/*
+!/docs/proof/
+/docs/proof/*
+!/docs/proof/agent-toolkit-amplify-skill.png
 !/.github/
 /.github/*
 !/.github/workflows/
