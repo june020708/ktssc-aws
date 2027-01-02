@@ -162,7 +162,10 @@ def test_unknown_first_message_still_opens_session():
 
 def test_answer_without_request_asks_product():
     reply = say(ANSWER)
-    assert (reply["type"], reply["message"]) == ("QUESTION", "어떤 상품을 찾으세요?")
+    assert (reply["type"], reply["message"]) == (
+        "QUESTION",
+        "어떤 상품을 찾으세요? 예산이 있으면 함께 알려 주세요.",
+    )
     assert reply["data"] is None
     assert saved(reply).request.missing_fields == ["product_name"]
 
@@ -221,3 +224,137 @@ def test_value_without_real_quote_is_not_used(extractor, monkeypatch):
         None,
         None,
     )
+
+
+# --- T03: 규격을 답하지 않으면 보류한다 ---
+
+
+def test_t03_holds_request_without_required_spec(extractor, caplog):
+    first = say("물티슈 사 줘")
+    assert first["message"] == "몇 팩을 살까요? 예산이 있으면 함께 알려 주세요."
+    assert first["data"] == {"options": ["3팩", "6팩", "12팩"]}
+
+    second = say("10팩", first)  # 수량은 버튼이 아니라 직접 입력한다
+    assert second["message"] == "몇 매짜리로 찾을까요?"  # 예산은 다시 묻지 않는다
+    assert saved(second).question_count == 2
+    before = saved(second)
+
+    for _ in range(2):
+        held = say("잘 모르겠어", second)
+        assert (held["type"], held["data"]) == ("NOTICE", None)
+        assert "매수" in held["message"]
+        assert saved(held) == before  # 더 묻지 않고, 추측해서 채우지도 않는다
+    assert "MISSING_INFO" in caplog.text
+
+    # 보류한 뒤에도 매수를 직접 입력하면 이어서 확정한다.
+    done = say("80매", held)
+    assert done["type"] == "CONFIRMED"
+    assert done["message"] == "물티슈 80매짜리 정확히 10팩을 찾아볼게요."
+
+
+def test_t03_continues_when_user_does_not_care():
+    reply = say("매수는 상관없어", say("10팩", say("물티슈 사 줘")))
+    assert reply["type"] == "CONFIRMED"
+    assert "매수는 상관없이" in reply["message"]
+    state = saved(reply)
+    assert state.request.waived_fields == ["sheets_per_pack"]
+    assert state.request.missing_fields == []
+    assert state.evidence["sheets_per_pack"] == "매수는 상관없어"
+
+
+def test_question_limit_counts_per_request():
+    first = say("잘 모르겠어", say("10팩", say("물티슈 사 줘")))
+    reply = say("물티슈 사 줘", say("잘 모르겠어", first))
+    assert reply["type"] == "QUESTION"
+    assert saved(reply).question_count == 1
+
+
+def test_old_quantity_button_is_not_applied_while_on_hold():
+    """두 번째 질문까지 수량을 못 정한 뒤 정하면, 수량 버튼은 지난 질문의 것이 된다."""
+    second = say("잘 모르겠어", say("물티슈 사 줘"))
+    assert second["data"] == {"options": ["3팩", "6팩", "12팩"]}
+    held = say("6팩", second)
+    assert held["type"] == "NOTICE"
+    assert say("3팩", held)["type"] == "NOTICE"
+    assert saved(held).request.quantity == 6
+    assert say("80매", held)["type"] == "CONFIRMED"
+
+
+# --- T04: 모순을 설명하고 검색하지 않는다 ---
+
+
+def test_t04_conflicting_budget_is_not_confirmed():
+    confirmed = say(ANSWER, say(FIRST))
+    reply = say("3만 원 이상, 최대 2만 원.", confirmed)
+    assert reply["type"] == "QUESTION"
+    assert "3만 원 이상" in reply["message"]
+    assert "2만 원 이하" in reply["message"]
+    # 고치기 전에는 무엇을 말해도 확정하지 않는다.
+    for _ in range(3):
+        assert say("잘 모르겠어", reply)["type"] == "QUESTION"
+    assert saved(reply).question_count == 1  # 모순은 질문 횟수에 넣지 않는다
+
+    fixed = say("최대 4만 원으로 바꿔 줘", reply)
+    assert fixed["type"] == "CONFIRMED"
+    assert "3만 원 이상 4만 원 이하" in fixed["message"]
+    before, after = saved(reply), saved(fixed)
+    assert after.request.request_version == 4
+    assert (after.request.min_budget, after.request.max_budget) == (30000, 40000)
+    # 예산 말고는 그대로다.
+    assert after.request.required_options == {"fragrance": "무향", "sheets_per_pack": 80}
+    assert after.request.quantity == before.request.quantity == 6
+
+
+def test_t04_conflict_is_explained_before_missing_information():
+    reply = say("3만 원 이상, 최대 2만 원.")
+    assert "3만 원 이상" in reply["message"]
+    fixed = say("최대 4만 원으로 바꿔 줘", reply)
+    assert fixed["message"] == "어떤 상품을 몇 개 살까요?"
+    request = saved(fixed).request
+    assert (request.min_budget, request.max_budget) == (30000, 40000)
+
+
+# --- 표준값 통일 ---
+
+
+def test_color_is_standardized():
+    reply = say("하얀색 마우스 1개 사 줘")
+    assert reply["message"] == "화이트 마우스 정확히 1개를 찾아볼게요."
+    state = saved(reply)
+    assert state.request.required_options == {"color": "화이트"}
+    assert state.evidence["color"] == "하얀색"  # 근거는 사용자가 쓴 말 그대로다
+
+
+def test_wipes_are_confirmed_in_packs():
+    reply = say("80매", say("물티슈 6개 사 줘"))
+    assert reply["message"] == "물티슈 80매짜리 정확히 6팩을 찾아볼게요."
+    assert saved(reply).request.unit == "팩"
+
+
+# --- 확인할 수 없는 필수 조건 ---
+
+TEXT_REQUEST = "무선 마우스 1개, 1600dpi 이상으로 사 줘"
+
+
+def test_text_condition_is_asked_before_search(extractor):
+    reply = say(TEXT_REQUEST)
+    assert reply["type"] == "QUESTION"
+    assert "'1600dpi 이상'" in reply["message"]
+    assert reply["data"] == {"options": ["선호 조건으로 바꾸기"]}
+    assert say("잘 모르겠어", reply)["data"] == reply["data"]
+
+    done = say("선호 조건으로 바꾸기", reply)
+    assert extractor.messages == [TEXT_REQUEST, "잘 모르겠어"]
+    assert done["type"] == "CONFIRMED"
+    assert "'1600dpi 이상' 조건은 맞는지 확인하지 못한 채" in done["message"]
+    request = saved(done).request
+    assert request.required_options == {"connection_type": "무선"}
+    assert request.preferred_options == {"text": ["1600dpi 이상"]}
+
+
+def test_text_condition_can_become_exact_value():
+    done = say("1600dpi로 해 줘", say(TEXT_REQUEST))
+    assert done["message"] == "무선 마우스 1600dpi짜리 정확히 1개를 찾아볼게요."
+    request = saved(done).request
+    assert request.required_options == {"connection_type": "무선", "dpi": 1600}
+    assert request.preferred_options == {}

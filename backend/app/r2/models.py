@@ -138,6 +138,36 @@ OPTION_TYPES: dict[str, type] = {
     "dpi": int,
 }
 
+# 표준값과 같은 뜻의 말. 띄어쓰기와 대소문자는 무시하므로 붙여 쓴 소문자로 적는다.
+# 여기에 없는 말은 사용자가 말한 대로 둔다.
+STANDARD_VALUES: dict[str, dict[str, tuple[str, ...]]] = {
+    "connection_type": {
+        "무선": ("무선연결", "wireless"),
+        "유선": ("유선연결", "wired"),
+    },
+    "color": {
+        "화이트": ("하얀색", "하양", "하얀", "흰색", "흰", "white"),
+        "블랙": ("검은색", "검정색", "검정", "검은", "까만색", "black"),
+        "레드": ("빨간색", "빨강", "빨간", "red"),
+        "블루": ("파란색", "파랑", "파란", "blue"),
+        "그레이": ("회색", "gray", "grey"),
+        "실버": ("은색", "silver"),
+    },
+    "fragrance": {
+        "무향": ("향없는", "향없음", "unscented"),
+        "유향": ("향있는", "향있음", "향첨가", "scented"),
+    },
+    "unit": {
+        "개": ("개입", "ea", "pcs"),
+        "팩": ("pack", "packs"),
+        "병": ("bottle", "bottles"),
+        "매": ("장",),
+        "세트": ("set",),
+        "박스": ("상자", "box"),
+        "봉": ("봉지",),
+    },
+}
+
 
 class Request(StrictModel):
     """구매·비교 조건. 모르는 값도 저장해야 하므로 누락과 모순은 여기서 검사하지 않는다."""
@@ -212,7 +242,9 @@ class Extraction(StrictModel):
     sort_by: SortBy | None
     options: list[ExtractedOption]
     waived_fields: list[str]
-    removed_fields: list[str]
+    removed_fields: list[str] = Field(
+        description="없애라고 한 조건. text 조건이면 저장된 문구 그대로"
+    )
     evidence: list[Evidence]
 
 

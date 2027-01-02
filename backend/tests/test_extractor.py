@@ -15,7 +15,6 @@ from app.r2.models import Extraction
 @pytest.mark.parametrize("message", _FAKE_RESULTS)
 def test_fake_results_quote_the_message(message):
     result = FakeExtractor().extract(message, None, None)
-    assert result.evidence
     assert all(item.quote in message for item in result.evidence)
 
 

@@ -5,12 +5,17 @@ import secrets
 
 from app.r2.models import (
     OPTION_TYPES,
+    STANDARD_VALUES,
     Extraction,
     Intent,
     Request,
+    RequestState,
     SavedOption,
     SavedQuestion,
 )
+
+# 빠진 조건은 최대 두 번만 묻는다. 그다음부터는 안내만 하고 직접 입력을 기다린다.
+MAX_QUESTIONS = 2
 
 # 상품 종류별 기준. 필수 규격이 있는 상품이 늘어나면 여기에 추가한다.
 PRODUCT_RULES = {
@@ -30,6 +35,25 @@ BOOL_TEXTS = {
     "eco_friendly": ("친환경", "친환경이 아닌"),
 }
 
+# 안내 문장에 쓸 조건 이름
+FIELD_LABELS = {
+    "product_name": "상품",
+    "quantity": "수량",
+    "min_budget": "최소 예산",
+    "max_budget": "최대 예산",
+    "sheets_per_pack": "매수",
+    "fragrance": "향",
+    "eco_friendly": "친환경 여부",
+    "volume_ml": "용량",
+    "weight_g": "무게",
+    "food_type": "식품 종류",
+    "model": "모델",
+    "color": "색상",
+    "connection_type": "연결 방식",
+    "bluetooth": "블루투스 여부",
+    "dpi": "DPI",
+}
+
 CONDITION_FIELDS = (
     "product_name",
     "quantity",
@@ -41,6 +65,9 @@ CONDITION_FIELDS = (
     "sort_by",
 )
 OPTION_FIELDS = {"REQUIRED": "required_options", "PREFERRED": "preferred_options"}
+BUDGET_FIELDS = ("min_budget", "max_budget")
+# "상관없다"고 할 수 있는 조건. 상품과 수량은 없으면 살 수 없으므로 받지 않는다.
+WAIVABLE_FIELDS = {*BUDGET_FIELDS, *OPTION_TYPES}
 
 
 # --- 추출 결과 확인 ---
@@ -60,7 +87,7 @@ def read_changes(extraction: Extraction, message: str) -> tuple[dict, dict[str, 
     for field in CONDITION_FIELDS:
         value = getattr(extraction, field)
         if field in quotes and not _is_blank(value):
-            changes[field] = value
+            changes[field] = _standard(field, value)
             evidence[field] = quotes[field]
 
     for option in extraction.options:
@@ -75,11 +102,35 @@ def read_changes(extraction: Extraction, message: str) -> tuple[dict, dict[str, 
         else:
             group[option.key] = value
             evidence[option.key] = quote
+
+    # 상관없다거나 빼 달라는 말도 근거가 있어야 한다. 값을 새로 말했으면 그 값을 쓴다.
+    waived = [
+        name
+        for name in extraction.waived_fields
+        if name in WAIVABLE_FIELDS and name in quotes and name not in evidence
+    ]
+    if waived:
+        changes["waived_fields"] = waived
+        evidence.update({name: quotes[name] for name in waived})
+    removed = [name for name in extraction.removed_fields if name in quotes]
+    if removed:
+        changes["removed_fields"] = removed
     return changes, evidence
 
 
 def _is_blank(value: str | int | bool | None) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _standard(field: str, value: str | int | bool) -> str | int | bool:
+    """같은 뜻의 말을 표준값으로 바꾼다. 목록에 없으면 말한 그대로 둔다."""
+    if not isinstance(value, str):
+        return value
+    word = "".join(value.split()).casefold()
+    for standard, same in STANDARD_VALUES.get(field, {}).items():
+        if word == standard or word in same:
+            return standard
+    return value.strip()
 
 
 def _typed_value(key: str, value: str | int | bool) -> str | int | bool | None:
@@ -90,6 +141,11 @@ def _typed_value(key: str, value: str | int | bool) -> str | int | bool | None:
         number = re.fullmatch(rf"(\d[\d,]*)\s*(?:{unit})?", value.strip(), re.I)
         if number:
             return int(number[1].replace(",", ""))
+    if expected is str:
+        value = _standard(key, value)
+        # R3는 연결 방식이 유선이나 무선이 아니면 요청 전체를 거절한다.
+        if key == "connection_type" and value not in STANDARD_VALUES[key]:
+            return None
     return value if type(value) is expected else None
 
 
@@ -116,22 +172,52 @@ def update_request(request: Request, changes: dict) -> Request:
 
 def _merge(request: Request, changes: dict) -> Request:
     data = request.model_dump()
-    for field, value in changes.items():
-        if field not in OPTION_FIELDS.values():
-            data[field] = value
-            continue
-        for key, option in value.items():
-            if key == "text":
-                old = data[field].get("text", [])
-                data[field]["text"] = [*old, *(t for t in option if t not in old)]
-            else:
-                # 같은 사양이 필수와 선호에 함께 남지 않게 한다.
-                for group in OPTION_FIELDS.values():
-                    data[group].pop(key, None)
-                data[field][key] = option
+    waived = changes.get("waived_fields", [])
+    for name in waived:
+        _clear(data, name)
+    # 지금은 확인할 수 없는 text 조건만 뺀다. 다른 조건을 없애는 것은 5단계에서 만든다.
+    for phrase in changes.get("removed_fields", []):
+        _clear_text(data, phrase)
+
+    given = {name: changes[name] for name in CONDITION_FIELDS if name in changes}
+    data.update(given)
+    for group in OPTION_FIELDS.values():
+        for key, value in changes.get(group, {}).items():
+            given[key] = value
+            if key != "text":
+                _clear(data, key)
+                data[group][key] = value
+                continue
+            for phrase in value:
+                if phrase not in data[group].get("text", []):
+                    _clear_text(data, phrase)
+                    data[group].setdefault("text", []).append(phrase)
+
+    # 상관없다고 했다가 값을 말하면 그 값을 따른다.
+    names = dict.fromkeys([*data["waived_fields"], *waived])
+    data["waived_fields"] = [name for name in names if name not in given]
+    # 팩으로 파는 물티슈를 "6개"라고 하면 6팩으로 본다.
+    if data["unit"] == DEFAULT_RULE["unit"]:
+        data["unit"] = _product_rule(data["product_name"])["unit"]
+
     merged = Request.model_validate(data)
     merged.missing_fields = _find_missing(merged)
     return merged
+
+
+def _clear(data: dict, name: str) -> None:
+    """예산이나 사양 하나를 지운다. 사양이 필수와 선호에 함께 남지 않게 둘 다 지운다."""
+    if name in BUDGET_FIELDS:
+        data.pop(name, None)
+    for group in OPTION_FIELDS.values():
+        data[group].pop(name, None)
+
+
+def _clear_text(data: dict, phrase: str) -> None:
+    for group in OPTION_FIELDS.values():
+        left = [text for text in data[group].pop("text", []) if text != phrase]
+        if left:
+            data[group]["text"] = left
 
 
 def _product_rule(product_name: str | None) -> dict:
@@ -148,19 +234,64 @@ def _find_missing(request: Request) -> list[str]:
         if request.quantity is None:
             missing.append("quantity")
         specs = _product_rule(request.product_name)["specs"]
-        missing += [key for key in specs if key not in request.required_options]
+        known = {*request.required_options, *request.waived_fields}
+        missing += [key for key in specs if key not in known]
     return missing
 
 
 # --- 질문 ---
 
 
-def next_question(request: Request) -> SavedQuestion | None:
-    """빠진 조건 중 먼저 물을 것 하나를 묻는다. 빠진 것이 없으면 None이다."""
-    if not request.missing_fields:
+def conflict_question(request: Request) -> SavedQuestion | None:
+    """함께 만족할 수 없는 조건을 설명하고 다시 묻는다. 모순이 없으면 None이다."""
+    low, high = request.min_budget, request.max_budget
+    if low is None or high is None or low <= high:
         return None
+    return SavedQuestion(
+        message=f"예산이 {_won(low)} 이상이면서 {_won(high)} 이하일 수는 없어요. "
+        "예산을 다시 알려 주세요."
+    )
+
+
+def text_question(request: Request) -> SavedQuestion | None:
+    """상품 정보로 확인할 수 없는 필수 조건을 하나씩 알리고 어떻게 바꿀지 묻는다."""
+    phrases = request.required_options.get("text")
+    if not phrases:
+        return None
+    return SavedQuestion(
+        message=f"'{phrases[0]}' 조건은 상품 정보로 확인할 수 없어요. "
+        "정확한 값으로 알려 주시거나, 확인하지 않아도 되면 선호 조건으로 바꿔 주세요.",
+        options=[
+            SavedOption(
+                label="선호 조건으로 바꾸기",
+                values={"preferred_options": {"text": [phrases[0]]}},
+            )
+        ],
+    )
+
+
+def should_ask_budget(state: RequestState) -> bool:
+    """예산은 혼자 묻지 않고, 모를 때 다른 질문과 함께 한 번만 묻는다."""
+    request = state.request
+    known = any(getattr(request, name) is not None for name in BUDGET_FIELDS)
+    waived = any(name in request.waived_fields for name in BUDGET_FIELDS)
+    return not (known or waived or state.budget_asked)
+
+
+def missing_message(request: Request) -> str:
+    names = ", ".join(_label(name) for name in request.missing_fields)
+    return (
+        f"아직 {_with_particle(names, '을', '를')} 몰라서 찾을 수 없어요. "
+        "직접 입력해 주시면 이어서 찾아볼게요."
+    )
+
+
+def missing_question(request: Request) -> SavedQuestion:
+    """빠진 조건 중 먼저 물을 것을 묻는다. 상품과 수량이 정해진 뒤에 규격을 묻는다."""
     field = request.missing_fields[0]
     if field == "product_name":
+        if "quantity" in request.missing_fields:
+            return SavedQuestion(message="어떤 상품을 몇 개 살까요?")
         return SavedQuestion(message="어떤 상품을 찾으세요?")
     if field == "quantity":
         rule = _product_rule(request.product_name)
@@ -240,14 +371,25 @@ def confirm_message(request: Request) -> str:
         sentence += f" {shipping} 금액으로"
     sentence += " 찾아볼게요."
 
-    if request.preferred_options:
-        wishes = ", ".join(
-            _option_text(k, v) for k, v in request.preferred_options.items()
-        )
+    preferred = dict(request.preferred_options)
+    unchecked = preferred.pop("text", None)
+    if preferred:
+        wishes = ", ".join(_option_text(k, v) for k, v in preferred.items())
         sentence += f" 가능하면 {wishes} 상품을 먼저 볼게요."
+    if unchecked:
+        # R3는 선호 조건의 text를 순위에 반영하지 않으므로 먼저 보겠다고 말하지 않는다.
+        phrases = _option_text("text", unchecked)
+        sentence += f" {phrases} 조건은 맞는지 확인하지 못한 채 찾아요."
+    if request.waived_fields:
+        names = ", ".join(_label(name) for name in request.waived_fields)
+        sentence += f" {_with_particle(names, '은', '는')} 상관없이 볼게요."
     if request.sort_by == "LOWEST_PRICE":
         sentence += " 가격이 낮은 순서로 볼게요."
     return sentence
+
+
+def _label(name: str) -> str:
+    return FIELD_LABELS.get(name, name)
 
 
 def _option_text(key: str, value: str | int | bool | list[str]) -> str:
