@@ -30,24 +30,30 @@ QUESTION = {
 
 @pytest.mark.parametrize(
     "body",
-    [CHAT_REQUEST_EXAMPLES["first"]["value"], {"message": "물티슈 사 줘"}],
+    [
+        CHAT_REQUEST_EXAMPLES["first"]["value"],
+        {"message": CHAT_REQUEST_EXAMPLES["first"]["value"]["message"]},
+    ],
 )
-def test_first_message_issues_session(body):
+def test_first_message_issues_ids(body):
     response = client.post("/chat", json=body)
     assert response.status_code == 200
-    session_id = response.json()["session_id"]
-    assert load_session(session_id).session_id == session_id
-    # 세션 ID 말고는 아직 고정 응답이다.
-    assert response.json() == {**QUESTION, "session_id": session_id}
+    reply = response.json()
+    session = load_session(reply["session_id"])
+    assert session.current_purchase_id == reply["request_id"]
+    # 식별자 말고는 인계서의 예시와 같다.
+    ids = {key: reply[key] for key in ("session_id", "request_id")}
+    assert reply == {**QUESTION, **ids}
 
 
 @pytest.mark.parametrize("name", ["answer", "button"])
-def test_next_message_keeps_session(name):
-    first = client.post("/chat", json={"message": "물티슈 사 줘"}).json()
-    body = {**CHAT_REQUEST_EXAMPLES[name]["value"], "session_id": first["session_id"]}
-    response = client.post("/chat", json=body)
-    assert response.status_code == 200
-    assert response.json() == first
+def test_docs_examples_work_with_issued_ids(name):
+    first = client.post("/chat", json=CHAT_REQUEST_EXAMPLES["first"]["value"]).json()
+    ids = {key: first[key] for key in ("session_id", "request_id")}
+    body = {**CHAT_REQUEST_EXAMPLES[name]["value"], **ids}
+    reply = client.post("/chat", json=body).json()
+    assert reply["type"] == {"answer": "CONFIRMED", "button": "QUESTION"}[name]
+    assert {key: reply[key] for key in ids} == ids
 
 
 def test_each_conversation_gets_its_own_session():

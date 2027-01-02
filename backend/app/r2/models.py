@@ -33,6 +33,18 @@ class ChatRequest(StrictModel):
 
 # --- 응답: 모든 응답은 같은 다섯 개 키를 쓰고 type으로 구분한다 ---
 
+# 모든 안내에 붙여 서버에 기록하는 사유 코드
+NoticeReason = Literal[
+    "APPROVAL_BUTTON_REQUIRED",
+    "WITHDRAWN",
+    "MISSING_INFO",
+    "STALE_REQUEST",
+    "NO_MATCH",
+    "ALL_REJECTED",
+    "SEARCH_ERROR",
+    "MODEL_ERROR",
+    "OUT_OF_SCOPE",
+]
 # 화면 상태가 바뀌어야 하는 안내만 화면에 코드를 보낸다.
 NoticeCode = Literal["WITHDRAWN", "NO_MATCH", "ALL_REJECTED", "SEARCH_ERROR"]
 
@@ -106,7 +118,25 @@ class ErrorResponse(BaseModel):
 
 # --- R3·R4에 넘기는 값: Request ---
 
+Intent = Literal["PURCHASE", "COMPARE"]
+QuantityCondition = Literal["EXACT", "MIN", "MAX"]
+SortBy = Literal["PREFERENCE", "LOWEST_PRICE"]
 Options = dict[str, str | int | bool | list[str]]
+
+# 쓸 수 있는 사양과 자료형. R3의 데모 상품 데이터를 받으면 거기서 읽은 목록으로 바꾼다.
+OPTION_TYPES: dict[str, type] = {
+    "sheets_per_pack": int,
+    "fragrance": str,
+    "eco_friendly": bool,
+    "volume_ml": int,
+    "weight_g": int,
+    "food_type": str,
+    "model": str,
+    "color": str,
+    "connection_type": str,
+    "bluetooth": bool,
+    "dpi": int,
+}
 
 
 class Request(StrictModel):
@@ -115,11 +145,11 @@ class Request(StrictModel):
     request_id: str
     request_version: int = Field(ge=1)
     user_id: str
-    intent: Literal["PURCHASE", "COMPARE"]
+    intent: Intent
     product_name: str | None = None
     quantity: int | None = Field(default=None, ge=1)
     unit: str | None = None
-    quantity_condition: Literal["EXACT", "MIN", "MAX"] | None = None
+    quantity_condition: QuantityCondition | None = None
     # 예산은 말하지 않았으면 null로 두지 않고 키를 생략한다.
     min_budget: int | None = Field(
         default=None, ge=0, exclude_if=lambda value: value is None
@@ -130,7 +160,7 @@ class Request(StrictModel):
     include_shipping: bool = True
     required_options: Options = Field(default_factory=dict)
     preferred_options: Options = Field(default_factory=dict)
-    sort_by: Literal["PREFERENCE", "LOWEST_PRICE"] = "PREFERENCE"
+    sort_by: SortBy = "PREFERENCE"
     missing_fields: list[str] = Field(default_factory=list)
     waived_fields: list[str] = Field(default_factory=list)
 
@@ -143,12 +173,57 @@ class Request(StrictModel):
         return options
 
 
+# --- 추출 결과: 이번 말에서 새로 나오거나 바뀐 것만 담는 서버 내부용 형식 ---
+
+
+class ExtractedOption(StrictModel):
+    key: str
+    value: str | int | bool
+    strength: Literal["REQUIRED", "PREFERRED"]
+
+
+class Evidence(StrictModel):
+    field: str = Field(description="조건 이름. 사양이면 사양의 key")
+    quote: str = Field(description="사용자가 쓴 표현 그대로")
+
+
+class Extraction(StrictModel):
+    """OpenAI의 엄격한 구조화 출력에 맞춰 모든 키가 필수다. null은 이번 말에 없다는 뜻이다."""
+
+    action: Literal[
+        "NEW_REQUEST",
+        "ANSWER",
+        "MODIFY",
+        "COMPARE_QUESTION",
+        "WITHDRAW",
+        "CANCEL",
+        "APPROVAL_TALK",
+        "MULTI_PRODUCT",
+        "OUT_OF_SCOPE",
+    ]
+    intent: Intent | None
+    product_name: str | None
+    quantity: int | None = Field(ge=1)
+    unit: str | None
+    quantity_condition: QuantityCondition | None
+    min_budget: int | None = Field(ge=0)
+    max_budget: int | None = Field(ge=0)
+    include_shipping: bool | None
+    sort_by: SortBy | None
+    options: list[ExtractedOption]
+    waived_fields: list[str]
+    removed_fields: list[str]
+    evidence: list[Evidence]
+
+
 # --- 서버에만 저장하는 대화 상태 ---
 
 
 class SavedOption(StrictModel):
     label: str = Field(description="버튼의 글자. message와 정확히 같은지 비교한다")
-    values: dict[str, JsonValue] = Field(description="이 선택지를 고르면 정해지는 값")
+    values: dict[str, JsonValue] = Field(
+        description="이 선택지를 고르면 정해지는 값. Request의 일부와 같은 모양이다"
+    )
 
 
 class SavedQuestion(StrictModel):
