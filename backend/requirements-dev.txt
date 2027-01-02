@@ -1,0 +1,4 @@
+# 개발과 테스트에만 쓰는 패키지. Docker 이미지에는 들어가지 않는다.
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0
