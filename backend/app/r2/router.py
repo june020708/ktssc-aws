@@ -3,13 +3,16 @@
 import json
 from typing import Annotated
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, HTTPException
 
+from app.r2.auth import create_session
+from app.r2.database import load_session, save_session
 from app.r2.models import (
     CHAT_REQUEST_EXAMPLES,
     CHAT_RESPONSE_EXAMPLES,
     ChatRequest,
     ChatResponse,
+    ErrorResponse,
     QuestionData,
     QuestionResponse,
 )
@@ -37,7 +40,8 @@ def _docs_examples(examples: dict) -> dict:
             "content": {
                 "application/json": {"examples": _docs_examples(CHAT_RESPONSE_EXAMPLES)}
             }
-        }
+        },
+        404: {"model": ErrorResponse, "description": "서버가 발급하지 않은 session_id"},
     },
 )
 def chat(
@@ -45,9 +49,22 @@ def chat(
         ChatRequest, Body(openapi_examples=_docs_examples(CHAT_REQUEST_EXAMPLES))
     ],
 ) -> QuestionResponse:
-    """**1단계 고정 응답이다.** 입력 형식만 검사하고, 내용과 상관없이 같은 질문을 돌려준다."""
+    """`session_id`가 null이면 새로 발급하고, 있으면 저장된 대화를 이어 간다.
+
+    **질문 내용은 아직 고정 응답이다.** `request_id`는 항상 `REQ1`이고, 받은 값은 확인하지 않는다.
+    예시의 `SES1`은 설명용이므로 그대로 보내면 404가 온다.
+    """
+    if body.session_id is None:
+        session = create_session()
+        save_session(session)
+    else:
+        session = load_session(body.session_id)
+        if session is None:
+            raise HTTPException(
+                404, "대화를 찾을 수 없어요. session_id를 null로 보내 새로 시작해 주세요."
+            )
     return QuestionResponse(
-        session_id="SES1",
+        session_id=session.session_id,
         request_id="REQ1",
         type="QUESTION",
         message="몇 팩을 살까요?",

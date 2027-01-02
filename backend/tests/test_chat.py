@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter, ValidationError
 
 from app.main import app
+from app.r2.database import load_session
 from app.r2.models import (
     CHAT_REQUEST_EXAMPLES,
     CHAT_RESPONSE_EXAMPLES,
@@ -29,15 +30,51 @@ QUESTION = {
 
 @pytest.mark.parametrize(
     "body",
-    [
-        *(example["value"] for example in CHAT_REQUEST_EXAMPLES.values()),
-        {"message": "물티슈 사 줘"},
-    ],
+    [CHAT_REQUEST_EXAMPLES["first"]["value"], {"message": "물티슈 사 줘"}],
 )
-def test_returns_fixed_question(body):
+def test_first_message_issues_session(body):
     response = client.post("/chat", json=body)
     assert response.status_code == 200
-    assert response.json() == QUESTION
+    session_id = response.json()["session_id"]
+    assert load_session(session_id).session_id == session_id
+    # 세션 ID 말고는 아직 고정 응답이다.
+    assert response.json() == {**QUESTION, "session_id": session_id}
+
+
+@pytest.mark.parametrize("name", ["answer", "button"])
+def test_next_message_keeps_session(name):
+    first = client.post("/chat", json={"message": "물티슈 사 줘"}).json()
+    body = {**CHAT_REQUEST_EXAMPLES[name]["value"], "session_id": first["session_id"]}
+    response = client.post("/chat", json=body)
+    assert response.status_code == 200
+    assert response.json() == first
+
+
+def test_each_conversation_gets_its_own_session():
+    ids = {
+        client.post("/chat", json={"message": "물티슈 사 줘"}).json()["session_id"]
+        for _ in range(2)
+    }
+    assert len(ids) == 2
+
+
+def test_user_belongs_to_one_session_and_stays_on_server():
+    first, other = (
+        client.post("/chat", json={"message": "물티슈 사 줘"}) for _ in range(2)
+    )
+    session_id = first.json()["session_id"]
+    user_id = load_session(session_id).user_id
+    assert user_id != load_session(other.json()["session_id"]).user_id
+    assert user_id not in first.text
+
+    client.post("/chat", json={"session_id": session_id, "message": "6팩"})
+    assert load_session(session_id).user_id == user_id
+
+
+def test_rejects_session_not_issued_by_server():
+    response = client.post("/chat", json={"session_id": "SES1", "message": "6팩"})
+    assert response.status_code == 404
+    assert load_session("SES1") is None
 
 
 @pytest.mark.parametrize(
@@ -79,6 +116,7 @@ def test_docs_show_formats_and_examples():
         name: example["value"] for name, example in CHAT_REQUEST_EXAMPLES.items()
     }
 
+    assert "404" in operation["responses"]
     response = operation["responses"]["200"]["content"]["application/json"]
     assert set(response["schema"]["discriminator"]["mapping"]) == {
         "QUESTION",
